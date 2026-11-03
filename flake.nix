@@ -41,7 +41,7 @@
       inherit (nixpkgs) lib;
       forAllSystems = lib.genAttrs lib.systems.flakeExposed;
 
-      workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./python; };
+      workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./tools/python; };
 
       overlay = workspace.mkPyprojectOverlay {
         sourcePreference = "wheel";
