@@ -1,7 +1,3 @@
-//! The agent client abstraction. The harness talks to the LLM only through
-//! this trait, so swapping providers (or faking one in tests) doesn't touch
-//! the state machine.
-
 use std::error::Error;
 use std::fmt;
 
@@ -21,13 +17,9 @@ pub enum AgentTurn {
         arguments: Value,
     },
     /// Block (up to the approval timeout) for a human decision on `prompt`.
-    RequestHuman {
-        prompt: String,
-    },
+    RequestHuman { prompt: String },
     /// Final answer: no more tool calls, wrap up.
-    FinalAnswer {
-        text: String,
-    },
+    FinalAnswer { text: String },
 }
 
 #[derive(Debug)]
@@ -46,8 +38,6 @@ pub trait AgentClient: Send + Sync {
     async fn complete(&self, context: &[ChatMessage]) -> Result<AgentTurn, AgentError>;
 }
 
-/// Placeholder until a real LLM client is wired in. Returns an error so the
-/// harness transitions to `Failed` instead of looping forever.
 pub struct UnconfiguredAgent;
 
 #[async_trait]

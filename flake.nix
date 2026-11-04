@@ -75,8 +75,6 @@
           )
       );
 
-      # Sandbox interpreter with matplotlib + pandas (see tools/sandbox).
-      # Used by the docker image via HILTOP_PYTHON.
       sandboxPythons = forAllSystems (
         system: pythonSets.${system}.mkVirtualEnv "hiltop-sandbox-env" workspace.deps.default
       );

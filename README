@@ -1,0 +1,10 @@
+
+
+
+ ```yaml
+   # docker-compose.yml (dev / local against a mock or local LLM)
+   environment:
+     HILTOP_LLM_BASE_URL: http://host.docker.internal:11434/v1
+     HILTOP_LLM_API_KEY: sk-local
+     HILTOP_LLM_MODEL: llama3.1
+ ```

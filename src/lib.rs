@@ -4,5 +4,6 @@ pub mod chat;
 pub mod db;
 pub mod engine;
 pub mod events;
+pub mod llm;
 pub mod state;
 pub mod tools;

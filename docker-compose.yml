@@ -6,6 +6,10 @@ services:
     environment:
       HILTOP_DB: /data/hiltop.db
       HILTOP_BIND: 0.0.0.0:8080
+      # LLM provider — set at runtime, never baked into the image.
+      # HILTOP_LLM_BASE_URL: http://host.docker.internal:11434/v1
+      # HILTOP_LLM_API_KEY: sk-local
+      # HILTOP_LLM_MODEL: llama3.1
     volumes:
       - hiltop-data:/data
     # For local LLM providers running on the host:

@@ -7,7 +7,7 @@
 //!
 //! - `GET  /health`                       — liveness probe
 //! - `POST /sessions`                     — create (or resume) a session and
-//!                                          start its harness loop
+//!   start its harness loop
 //! - `GET  /sessions/{id}`                — session state + context memory
 //! - `POST /sessions/{id}/messages`       — inject a user message and (re)run
 //! - `GET  /sessions/{id}/events`         — SSE: replay history, then live
@@ -15,7 +15,8 @@
 //! - `POST /sessions/{id}/decisions`      — approve/deny a pending approval
 //!
 //! Configuration via env: `HILTOP_BIND` (default `0.0.0.0:8080`),
-//! `HILTOP_DB` (default `hiltop.db`), `HILTOP_SANDBOX_DIR`.
+//! `HILTOP_DB` (default `hiltop.db`), `HILTOP_SANDBOX_DIR`, and the
+//! LLM provider variables documented in [`hiltop::llm`].
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -33,6 +34,7 @@ use hiltop::approval::{ApprovalBroker, HumanDecision};
 use hiltop::chat::ChatMessage;
 use hiltop::db::DbPool;
 use hiltop::engine::run_harness_loop;
+use hiltop::llm::{OpenAiClient, OpenAiConfig};
 use hiltop::events::{EventBus, HarnessEvent, LiveEvent};
 use hiltop::state::{HarnessState, Session};
 use hiltop::tools::ToolRegistry;
@@ -88,10 +90,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     println!("python sandbox working dir: {}", sandbox_dir.display());
 
-    // TODO: replace with a real model-provider client (implement
-    // `AgentClient` against the provider's HTTP API). Sessions transition to
-    // `Failed` until then.
-    let agent: Arc<dyn AgentClient> = Arc::new(UnconfiguredAgent);
+    // LLM client: configured from HILTOP_LLM_* env vars at container
+    // *runtime* — the endpoint/key/model are never baked into the image.
+    // Unset base URL falls back to `UnconfiguredAgent` (sessions fail
+    // loudly rather than silently hitting a default provider).
+    let agent: Arc<dyn AgentClient> = match OpenAiConfig::from_env()? {
+        Some(config) => {
+            let schemas = tools
+                .tool_infos()
+                .into_iter()
+                .map(tools::ToolSchema::from)
+                .collect();
+            println!(
+                "llm: {} model={}",
+                config.base_url, config.model
+            );
+            Arc::new(OpenAiClient::new(config, schemas)?)
+        }
+        None => {
+            println!("llm: HILTOP_LLM_BASE_URL unset; sessions will fail until configured");
+            Arc::new(UnconfiguredAgent)
+        }
+    };
 
     let state = AppState {
         db,
