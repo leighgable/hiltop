@@ -23,7 +23,10 @@
 //! batches under that directory), `HILTOP_SYSTEM_PROMPT` (overrides the
 //! embedded default system prompt sent to the model),
 //! `HILTOP_APPROVAL_TIMEOUT_SECS` (default 300: how long a harness loop
-//! waits for a human decision before continuing on its own).
+//! waits for a human decision before continuing on its own),
+//! `HILTOP_GRPC_ENDPOINT` (optional: forward every harness event to an
+//! external `NotificationService` gRPC endpoint, e.g. a bridge onto
+//! RabbitMQ; unset = no forwarding).
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -100,7 +103,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = DbPool::new(&db_path)?;
     println!("database: {db_path}");
 
-    let events = EventBus::new(db.clone());
+    let mut events = EventBus::new(db.clone());
+
+    // Optional outbound notifications: when HILTOP_GRPC_ENDPOINT is set,
+    // every harness event is also forwarded to that NotificationService
+    // endpoint (e.g. a gRPC→RabbitMQ bridge). Unset = no forwarding, no
+    // connection attempts.
+    if let Ok(endpoint) = std::env::var("HILTOP_GRPC_ENDPOINT") {
+        events.attach_grpc_sink(&endpoint);
+        println!("grpc sink: forwarding events to {endpoint}");
+    }
 
     // Log sink: prints every session's events. Replace/add subscribers as
     // needed (SSE endpoint below covers live UI needs).

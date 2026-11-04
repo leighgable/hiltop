@@ -83,9 +83,7 @@ impl OpenAiConfig {
         let model = env::var("HILTOP_LLM_MODEL").map_err(|_| {
             "HILTOP_LLM_MODEL is required when HILTOP_LLM_BASE_URL is set".to_string()
         })?;
-        let api_key = env::var("HILTOP_LLM_API_KEY")
-            .ok()
-            .filter(|k| !k.is_empty());
+        let api_key = api_key_from_env();
         let timeout = env::var("HILTOP_LLM_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -99,6 +97,21 @@ impl OpenAiConfig {
             timeout,
         }))
     }
+}
+
+/// API key from `HILTOP_LLM_API_KEY`, falling back to the file named by
+/// `HILTOP_LLM_API_KEY_FILE` (trimmed). Returns `None` when neither is set.
+fn api_key_from_env() -> Option<String> {
+    if let Some(key) = env::var("HILTOP_LLM_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+    {
+        return Some(key);
+    }
+    let path = env::var("HILTOP_LLM_API_KEY_FILE").ok()?;
+    let key = std::fs::read_to_string(path).ok()?;
+    let key = key.trim().to_string();
+    (!key.is_empty()).then_some(key)
 }
 
 /// `AgentClient` backed by any OpenAI-compatible `/chat/completions`
@@ -393,6 +406,23 @@ mod tests {
             }
             other => panic!("expected ToolCall, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn api_key_falls_back_to_secrets_file() {
+        // Same env-mutation caveat as the config test: this suite must stay
+        // single-threaded about env.
+        let file = std::env::temp_dir().join(format!("hiltop-key-test-{}", std::process::id()));
+        std::fs::write(&file, "sk-from-file\n").unwrap();
+        unsafe { env::remove_var("HILTOP_LLM_API_KEY") };
+        unsafe { env::set_var("HILTOP_LLM_API_KEY_FILE", &file) };
+        assert_eq!(api_key_from_env().as_deref(), Some("sk-from-file"));
+        // Direct env var wins over the file.
+        unsafe { env::set_var("HILTOP_LLM_API_KEY", "sk-direct") };
+        assert_eq!(api_key_from_env().as_deref(), Some("sk-direct"));
+        unsafe { env::remove_var("HILTOP_LLM_API_KEY") };
+        unsafe { env::remove_var("HILTOP_LLM_API_KEY_FILE") };
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

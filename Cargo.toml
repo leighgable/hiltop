@@ -36,3 +36,18 @@ reqwest = { version = "0.12", default-features = false, features = [
   "json",
 ] }
 serde_yaml = "0.9"
+# Optional outbound notification sink (HILTOP_GRPC_ENDPOINT). Plaintext
+# http/2 only; add the `tls-ring` feature to tonic if an https endpoint is
+# needed. Matches the rustls-not-native-tls choice made for reqwest above:
+# the nix docker image stays free of openssl.
+tonic = { version = "0.14", features = ["transport"] }
+prost = "0.14"
+# Prost codec the tonic 0.14 generated client code references at runtime.
+tonic-prost = "0.14"
+
+[build-dependencies]
+# tonic 0.14 split prost codegen out of tonic-build into tonic-prost-build.
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }

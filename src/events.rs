@@ -9,7 +9,12 @@
 //!   dropped with a `Lagged` error instead of slowing the loop;
 //! - an unbounded queue drained by a background writer task that persists
 //!   every event through [`DbPool::insert_event`], giving an ordered audit
-//!   log that late joiners can replay via `DbPool::list_events`.
+//!   log that late joiners can replay via `DbPool::list_events`;
+//! - optionally (only when the deployment sets `HILTOP_GRPC_ENDPOINT`), a
+//!   background forwarder that hands every event to an external
+//!   `NotificationService` gRPC endpoint — e.g. a bridge onto RabbitMQ.
+//!   Disabled by default; events published while the endpoint is down are
+//!   dropped after logging (the SQLite audit log stays the durable record).
 //!
 //! This is the "callback" surface for a UI: subscribe, then render
 //! [`HarnessEvent`]'s `Display` impl (e.g. `tool call execute_python …`).
@@ -25,6 +30,13 @@ use tokio::task::JoinHandle;
 use crate::approval::HumanDecision;
 use crate::db::DbPool;
 use crate::state::HarnessState;
+
+/// Generated from `proto/notifications.proto`. The notification bridge
+/// (external to hiltop, e.g. a gRPC→RabbitMQ gateway) implements
+/// `NotificationService`; hiltop is only a client.
+pub mod notifications {
+    tonic::include_proto!("hiltop.notifications");
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -116,6 +128,10 @@ pub struct EventBus {
     /// Shut the writer down (and drain the queue) on shutdown.
     shutdown: mpsc::Sender<()>,
     writer: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// Hand-off to the optional gRPC forwarder (`HILTOP_GRPC_ENDPOINT`).
+    /// `None` = no forwarding, `publish` skips it entirely.
+    grpc: Option<mpsc::UnboundedSender<BusMessage>>,
+    grpc_task: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl EventBus {
@@ -154,7 +170,26 @@ impl EventBus {
             queue,
             shutdown,
             writer: Arc::new(Mutex::new(Some(writer))),
+            grpc: None,
+            grpc_task: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Attach a best-effort gRPC sink: every subsequently published event is
+    /// also forwarded to the `NotificationService` at `endpoint` (e.g.
+    /// `http://rabbitmq-bridge:50051`), one unary `Notify` per event. No-op
+    /// if a sink is already attached. Events published while the endpoint is
+    /// unreachable queue up until the first successful connect; afterwards a
+    /// failing call just logs and drops the event.
+    pub fn attach_grpc_sink(&mut self, endpoint: &str) {
+        if self.grpc.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::unbounded_channel::<BusMessage>();
+        let endpoint = endpoint.to_string();
+        let task = tokio::spawn(async move { grpc_sink_loop(endpoint, rx).await });
+        self.grpc = Some(tx);
+        *self.grpc_task.lock().unwrap() = Some(task);
     }
 
     /// Flush the queue and stop the writer task. Call at shutdown so no
@@ -164,6 +199,12 @@ impl EventBus {
         if let Ok(mut guard) = self.writer.lock() {
             if let Some(handle) = guard.take() {
                 let _ = handle.await;
+            }
+        }
+        // The gRPC sink is best-effort; abort without waiting for the bridge.
+        if let Ok(mut guard) = self.grpc_task.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
             }
         }
     }
@@ -180,8 +221,14 @@ impl EventBus {
         // best-effort by design.
         let _ = self.queue.send(BusMessage {
             session_id: session_id.to_string(),
-            event,
+            event: event.clone(),
         });
+        if let Some(tx) = &self.grpc {
+            let _ = tx.send(BusMessage {
+                session_id: session_id.to_string(),
+                event,
+            });
+        }
     }
 
     /// Subscribe to the live event stream (all sessions). Returns
@@ -189,6 +236,51 @@ impl EventBus {
     /// `DbPool::list_events`.
     pub fn subscribe(&self) -> broadcast::Receiver<LiveEvent> {
         self.broadcast.subscribe()
+    }
+}
+
+/// Drain forwarded events into the external `NotificationService`. Connect
+/// first (retrying, so a bridge that starts after hiltop doesn't lose early
+/// events — they accumulate in the unbounded queue); then one unary `Notify`
+/// per event, serialized. Anything that fails is logged and dropped:
+/// notifications must never crash the harness, and the SQLite audit log
+/// remains the durable record.
+async fn grpc_sink_loop(
+    endpoint: String,
+    mut rx: mpsc::UnboundedReceiver<BusMessage>,
+) {
+    use notifications::notification_service_client::NotificationServiceClient;
+
+    let mut client = loop {
+        match NotificationServiceClient::connect(endpoint.clone()).await {
+            Ok(client) => break client,
+            Err(e) => {
+                eprintln!("grpc sink: connect to {endpoint} failed: {e}; retrying in 2s");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    };
+
+    while let Some(msg) = rx.recv().await {
+        let event_json = match serde_json::to_string(&msg.event) {
+            Ok(json) => json,
+            Err(e) => {
+                eprintln!("grpc sink: event serialization failed: {e}");
+                continue;
+            }
+        };
+        let request = tonic::Request::new(notifications::Notification {
+            session_id: msg.session_id,
+            event_json,
+        });
+        match client.notify(request).await {
+            Ok(response) => {
+                if !response.into_inner().accepted {
+                    eprintln!("grpc sink: endpoint rejected an event");
+                }
+            }
+            Err(e) => eprintln!("grpc sink: notify failed: {e}"),
+        }
     }
 }
 
@@ -239,5 +331,77 @@ mod tests {
             to: HarnessState::AwaitingAgent,
         };
         assert_eq!(ev.to_string(), "state: initialized -> awaiting_agent");
+    }
+
+    /// In-process `NotificationService` that records every `Notify` call, so
+    /// the gRPC sink can be exercised end-to-end on a real socket.
+    #[derive(Default, Clone)]
+    struct RecordingBridge {
+        received: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    #[tonic::async_trait]
+    impl notifications::notification_service_server::NotificationService
+        for RecordingBridge
+    {
+        async fn notify(
+            &self,
+            request: tonic::Request<notifications::Notification>,
+        ) -> Result<tonic::Response<notifications::NotifyAck>, tonic::Status> {
+            let inner = request.into_inner();
+            self.received
+                .lock()
+                .unwrap()
+                .push((inner.session_id, inner.event_json));
+            Ok(tonic::Response::new(notifications::NotifyAck {
+                accepted: true,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn grpc_sink_forwards_published_events() {
+        use notifications::notification_service_server::NotificationServiceServer;
+
+        let bridge = RecordingBridge::default();
+        let received = bridge.received.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(NotificationServiceServer::new(bridge))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                    listener,
+                ))
+                .await
+                .unwrap();
+        });
+
+        let db = DbPool::in_memory().unwrap();
+        let mut bus = EventBus::new(db.clone());
+        bus.attach_grpc_sink(&format!("http://{addr}"));
+
+        bus.publish(
+            "s1",
+            HarnessEvent::ToolCallStarted {
+                call_id: "c1".into(),
+                name: "execute_python".into(),
+                arguments: serde_json::json!({ "code": "1+1" }),
+            },
+        );
+
+        // The sink retries its initial connect, so poll briefly.
+        for _ in 0..100 {
+            if !received.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let got = received.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "s1");
+        let event: serde_json::Value = serde_json::from_str(&got[0].1).unwrap();
+        assert_eq!(event["kind"], "tool_call_started");
+        assert_eq!(event["name"], "execute_python");
     }
 }

@@ -158,9 +158,9 @@ pub fn describe_source(source: &ResolvedSource) -> String {
 mod tests {
     use super::*;
 
-    fn fixture() -> (PathBuf, PathBuf) {
+    fn fixture(name: &str) -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!(
-            "hiltop-resolve-test-{}",
+            "hiltop-resolve-{name}-{}",
             std::process::id()
         ));
         let dir = root
@@ -176,7 +176,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolves_tabular_files_only() {
-        let (root, _dir) = fixture();
+        let (root, _dir) = fixture("basic");
         let resolver = FileSystemResolver::new(&root);
         let source = resolver.resolve("org1", "user1", "entity1").await.unwrap();
         assert_eq!(source.files.len(), 2, "notes.txt is filtered out");
@@ -187,7 +187,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_bad_segments_and_missing_dirs() {
-        let (root, _dir) = fixture();
+        let (root, _dir) = fixture("badseg");
         let resolver = FileSystemResolver::new(&root);
         assert!(resolver.resolve("../etc", "user1", "entity1").await.is_err());
         assert!(resolver.resolve("org1", "user1", "nope").await.is_err());
@@ -197,8 +197,9 @@ mod tests {
     #[tokio::test]
     async fn empty_directory_is_an_error() {
         let root = std::env::temp_dir().join(format!(
-            "hiltop-resolve-empty-{}",
-            std::process::id()
+            "hiltop-resolve-empty-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
         ));
         std::fs::create_dir_all(root.join("o").join("u").join("e")).unwrap();
         let resolver = FileSystemResolver::new(&root);

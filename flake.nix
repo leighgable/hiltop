@@ -102,6 +102,8 @@
           version = "0.1.0";
           src = hiltopSrc;
           cargoLock.lockFile = ./Cargo.lock;
+          # build.rs runs tonic-build, which shells out to protoc.
+          nativeBuildInputs = [ pkgsFor.${system}.protobuf ];
           # Tests bind TCP sockets and spawn python; not allowed in the nix
           # build sandbox. Run them in the devShell / CI instead.
           doCheck = false;
@@ -115,12 +117,7 @@
           hiltop-service = hiltopServices.${system};
           sandbox-python = sandboxPythons.${system};
 
-          # dockerTools images have no shell/coreutils: create /tmp (1777)
-          # directly in the closure.
-          tmpDir = pkgs.runCommand "hiltop-image-tmp" { } ''
-            mkdir -p $out/tmp
-            chmod 1777 $out/tmp
-          '';
+          # /tmp and /data are created in fakeRootCommands below.
         in
         pkgs.dockerTools.buildLayeredImage {
           name = "hiltop-service";
@@ -131,8 +128,26 @@
             sandbox-python
             pkgs.cacert
             pkgs.dockerTools.fakeNss # provides `nobody`
-            tmpDir
           ];
+
+          # Create /data owned by `nobody` (uid 65534) and /tmp as a
+          # world-writable sticky dir. This runs under fakeroot just
+          # before the layer is tarred up, so ownership and modes are
+          # recorded in the image layer. (A plain runCommand cannot do
+          # this: the nix sandbox forbids chown to another uid, and a
+          # 1777 dir added via `contents` loses its mode when symlinkJoin
+          # + tar dereferencing serializes it, leaving /tmp as root 0755.)
+          # Docker copies the image dir's ownership into freshly created
+          # anonymous volumes; without this, /data is root-owned and the
+          # service (running as `nobody`) cannot create its SQLite db,
+          # and matplotlib cannot create $MPLCONFIGDIR under /tmp.
+          fakeRootCommands = ''
+            mkdir -p data
+            chown 65534:65534 data
+            chmod 0755 data
+            mkdir -p tmp
+            chmod 1777 tmp
+          '';
 
           maxLayers = 25;
 
@@ -189,6 +204,8 @@
             packages = [
               virtualenv
               pkgs.uv
+              # tonic-build (build.rs) invokes protoc.
+              pkgs.protobuf
             ];
             env = {
               UV_NO_SYNC = "1";

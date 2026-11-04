@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package hiltop.notifications;
+
+// Optional outbound notification bridge. hiltop-service acts purely as a
+// client of this service: when HILTOP_GRPC_ENDPOINT is set at runtime, every
+// published HarnessEvent is forwarded here as one unary Notify call. A
+// typical implementation fans the events out onto the deployment's message
+// bus (e.g. RabbitMQ). When the env var is unset, nothing is sent.
+service NotificationService {
+  rpc Notify(Notification) returns (NotifyAck);
+}
+
+message Notification {
+  // Session the event belongs to.
+  string session_id = 1;
+  // JSON serialization of `HarnessEvent` (src/events.rs). It is serde-tagged:
+  // the `kind` field discriminates the variant ("state_changed",
+  // "tool_call_started", "tool_call_finished", "human_approval_requested",
+  // "human_decision").
+  string event_json = 2;
+}
+
+message NotifyAck {
+  // False lets the bridge reject an event explicitly; hiltop only logs it.
+  bool accepted = 1;
+}
