@@ -28,6 +28,41 @@ use tools::ToolSchema;
 use crate::agent::{AgentClient, AgentError, AgentTurn};
 use crate::chat::{ChatMessage, ChatRole};
 
+/// Pseudo-tool the model calls to hand a question to the human operator.
+/// Intercepted by the client and mapped to [`AgentTurn::RequestHuman`] — it
+/// is never sent to the tool registry. Function-calling is a much more
+/// reliable channel for this than asking the model for a special output
+/// format.
+pub const ASK_HUMAN_TOOL_NAME: &str = "ask_human";
+
+/// Tool schema advertised to the model for `ask_human`.
+fn ask_human_tool_schema() -> ToolSchema {
+    ToolSchema {
+        tool_type: "function".to_string(),
+        function: tools::FunctionCall {
+            name: ASK_HUMAN_TOOL_NAME.to_string(),
+            description: Some(
+                "Ask the human operator a question in natural language, when a \
+                 modeling decision cannot be resolved by inspecting the data. \
+                 Batch all open questions into ONE call, numbered, each with \
+                 your recommended default; if the human does not answer, your \
+                 defaults are used."
+                    .to_string(),
+            ),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "The full question for the human, in natural language."
+                    }
+                },
+                "required": ["question"]
+            }),
+        },
+    }
+}
+
 /// Runtime configuration for the OpenAI-compatible client.
 pub struct OpenAiConfig {
     pub base_url: String,
@@ -45,16 +80,24 @@ impl OpenAiConfig {
         };
         let base_url = base_url.trim_end_matches('/').to_string();
 
-        let model = env::var("HILTOP_LLM_MODEL")
-            .map_err(|_| "HILTOP_LLM_MODEL is required when HILTOP_LLM_BASE_URL is set".to_string())?;
-        let api_key = env::var("HILTOP_LLM_API_KEY").ok().filter(|k| !k.is_empty());
+        let model = env::var("HILTOP_LLM_MODEL").map_err(|_| {
+            "HILTOP_LLM_MODEL is required when HILTOP_LLM_BASE_URL is set".to_string()
+        })?;
+        let api_key = env::var("HILTOP_LLM_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty());
         let timeout = env::var("HILTOP_LLM_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .map(Duration::from_secs)
             .unwrap_or(Duration::from_secs(120));
 
-        Ok(Some(Self { base_url, api_key, model, timeout }))
+        Ok(Some(Self {
+            base_url,
+            api_key,
+            model,
+            timeout,
+        }))
     }
 }
 
@@ -88,10 +131,12 @@ impl OpenAiClient {
 #[async_trait]
 impl AgentClient for OpenAiClient {
     async fn complete(&self, context: &[ChatMessage]) -> Result<AgentTurn, AgentError> {
+        let mut tools = self.tools.clone();
+        tools.push(ask_human_tool_schema());
         let request = ChatCompletionRequest {
             model: &self.model,
             messages: context.iter().map(ApiMessage::from).collect(),
-            tools: &self.tools,
+            tools: &tools,
         };
 
         let mut builder = self.http.post(&self.url).json(&request);
@@ -99,24 +144,46 @@ impl AgentClient for OpenAiClient {
             builder = builder.bearer_auth(key);
         }
 
-        let response = builder.send().await.map_err(|e| {
-            AgentError(format!("POST {} failed: {e}", self.url))
-        })?;
+        let response = builder
+            .send()
+            .await
+            .map_err(|e| AgentError(format!("POST {} failed: {e}", self.url)))?;
 
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
             let snippet: String = body.chars().take(500).collect();
-            return Err(AgentError(format!("LLM request failed ({status}): {snippet}")));
+            return Err(AgentError(format!(
+                "LLM request failed ({status}): {snippet}"
+            )));
         }
 
-        let completion: ChatCompletionResponse = response.json().await.map_err(|e| {
-            AgentError(format!("decoding LLM response: {e}"))
-        })?;
+        let completion: ChatCompletionResponse = response
+            .json()
+            .await
+            .map_err(|e| AgentError(format!("decoding LLM response: {e}")))?;
 
         let Some(choice) = completion.choices.into_iter().next() else {
             return Err(AgentError("LLM returned no choices".to_string()));
         };
+
+        // A call to the `ask_human` pseudo-tool becomes a human-approval
+        // turn; everything else stays a regular tool call.
+        if let Some(call) = choice
+            .message
+            .tool_calls
+            .as_ref()
+            .and_then(|calls| calls.first())
+            .filter(|call| call.function.name == ASK_HUMAN_TOOL_NAME)
+        {
+            let question = serde_json::from_str::<Value>(&call.function.arguments)
+                .ok()
+                .and_then(|args| {
+                    args.get("question").and_then(Value::as_str).map(String::from)
+                })
+                .unwrap_or_else(|| "The agent has a question for you.".to_string());
+            return Ok(AgentTurn::RequestHuman { prompt: question });
+        }
 
         to_agent_turn(choice.message)
     }
@@ -295,7 +362,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             turn,
-            AgentTurn::FinalAnswer { text: "done".to_string() }
+            AgentTurn::FinalAnswer {
+                text: "done".to_string()
+            }
         );
     }
 
@@ -313,13 +382,47 @@ mod tests {
         })
         .unwrap();
         match turn {
-            AgentTurn::ToolCall { call_id, name, arguments } => {
+            AgentTurn::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => {
                 assert_eq!(call_id, "call_1");
                 assert_eq!(name, "python-sandbox");
                 assert_eq!(arguments["code"], "print(1)");
             }
             other => panic!("expected ToolCall, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ask_human_interception_maps_to_request_human() {
+        // Mirrors the interception in `OpenAiClient::complete`: an
+        // ask_human tool call becomes a RequestHuman turn.
+        let args = serde_json::json!({"question": "Does amount include tax?"});
+        let call = ResponseToolCall {
+            id: "call_3".to_string(),
+            function: ResponseFunction {
+                name: ASK_HUMAN_TOOL_NAME.to_string(),
+                arguments: serde_json::to_string(&args).unwrap(),
+            },
+        };
+        assert_eq!(call.function.name, ASK_HUMAN_TOOL_NAME);
+        let question = serde_json::from_str::<Value>(&call.function.arguments)
+            .unwrap()
+            .get("question")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap();
+        assert_eq!(question, "Does amount include tax?");
+    }
+
+    #[test]
+    fn ask_human_schema_is_valid_tool_schema() {
+        let schema = ask_human_tool_schema();
+        assert_eq!(schema.tool_type, "function");
+        assert_eq!(schema.function.name, ASK_HUMAN_TOOL_NAME);
+        assert!(schema.function.parameters.get("required").is_some());
     }
 
     #[test]

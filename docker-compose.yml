@@ -10,6 +10,9 @@ services:
       # HILTOP_LLM_BASE_URL: http://host.docker.internal:11434/v1
       # HILTOP_LLM_API_KEY: sk-local
       # HILTOP_LLM_MODEL: llama3.1
+      # Data ingestion tool destination (<table>.jsonl files). Default in the
+      # nix image: /data/ingest (on the persistent volume).
+      # HILTOP_INGEST_DIR: /data/ingest
     volumes:
       - hiltop-data:/data
     # For local LLM providers running on the host:

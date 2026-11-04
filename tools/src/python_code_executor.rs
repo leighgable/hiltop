@@ -21,11 +21,13 @@ use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Content, FunctionCall, ToolInfo, ToolResult};
+use crate::{Content, FunctionCall, Tool, ToolInfo, ToolResult, tool_error};
 
 /// The embedded sandbox script (kept in sync with `tools/sandbox/executor.py`).
 const EXECUTOR_SCRIPT: &str = include_str!("../sandbox/executor.py");
@@ -377,6 +379,50 @@ pub fn handle_tool_call(
             content: vec![Content::Text { text: e.to_string() }],
             is_error: Some(true),
         },
+    }
+}
+
+/// [`Tool`] adapter around the persistent sandbox so the registry can treat
+/// it uniformly with every other tool.
+pub struct PythonTool {
+    executor: Arc<Mutex<PythonExecutor>>,
+}
+
+impl PythonTool {
+    pub fn new(executor: PythonExecutor) -> Self {
+        Self {
+            executor: Arc::new(Mutex::new(executor)),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for PythonTool {
+    fn name(&self) -> &'static str {
+        TOOL_NAME
+    }
+
+    fn info(&self, server_id: &str) -> ToolInfo {
+        python_tool_info(server_id)
+    }
+
+    async fn call(&self, arguments: &Value) -> ToolResult {
+        let executor = self.executor.clone();
+        let call = FunctionCall {
+            name: TOOL_NAME.to_string(),
+            description: None,
+            parameters: arguments.clone(),
+        };
+        // The subprocess round-trip is blocking I/O; keep it off the executor.
+        match tokio::task::spawn_blocking(move || match executor.lock() {
+            Ok(mut executor) => handle_tool_call(&mut executor, &call),
+            Err(_) => tool_error("python sandbox lock poisoned"),
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => tool_error(format!("python sandbox task failed to complete: {e}")),
+        }
     }
 }
 

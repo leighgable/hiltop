@@ -5,5 +5,8 @@ pub mod db;
 pub mod engine;
 pub mod events;
 pub mod llm;
+pub mod prompt;
+pub mod resolve;
 pub mod state;
 pub mod tools;
+pub mod validate;

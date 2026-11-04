@@ -14,7 +14,6 @@ pub enum HarnessState {
         arguments: serde_json::Value,
     },
     AwaitingHumanApproval { prompt: String },
-    IngestingData,
     Completed,
     Failed { reason: String },
 }
@@ -28,7 +27,6 @@ impl fmt::Display for HarnessState {
                 write!(f, "executing_tool:{tool_name}")
             }
             HarnessState::AwaitingHumanApproval { .. } => write!(f, "awaiting_human_approval"),
-            HarnessState::IngestingData => write!(f, "ingesting_data"),
             HarnessState::Completed => write!(f, "completed"),
             HarnessState::Failed { .. } => write!(f, "failed"),
         }

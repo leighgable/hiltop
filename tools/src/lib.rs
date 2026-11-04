@@ -1,8 +1,49 @@
 use core::fmt::Display;
+
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod ingest;
 pub mod python_code_executor;
+
+/// One agent-callable tool.
+///
+/// The harness registry holds `Box<dyn Tool>` values and stays agnostic to
+/// what they do; the engine only ever sees names, schemas, and results.
+#[async_trait]
+pub trait Tool: Send + Sync {
+    /// Name the agent uses to call this tool (function-calling name).
+    fn name(&self) -> &'static str;
+
+    /// Description + JSON input schema, advertised to the model alongside
+    /// any other tools.
+    fn info(&self, server_id: &str) -> ToolInfo;
+
+    /// Execute one call. Implementations return a `ToolResult` even for bad
+    /// input so the agent always gets feedback.
+    async fn call(&self, arguments: &Value) -> ToolResult;
+}
+
+/// Successful tool result with a single text block.
+pub fn text_result(text: impl Into<String>) -> ToolResult {
+    ToolResult {
+        content: vec![Content::Text {
+            text: text.into(),
+        }],
+        is_error: Some(false),
+    }
+}
+
+/// Error tool result with a single text block.
+pub fn tool_error(text: impl Into<String>) -> ToolResult {
+    ToolResult {
+        content: vec![Content::Text {
+            text: text.into(),
+        }],
+        is_error: Some(true),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ToolInfo {

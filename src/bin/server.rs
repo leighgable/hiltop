@@ -9,6 +9,8 @@
 //! - `POST /sessions`                     — create (or resume) a session and
 //!   start its harness loop
 //! - `GET  /sessions/{id}`                — session state + context memory
+//! - `GET  /sessions/{id}/result`         — caller-facing result: UUIDs +
+//!   YAML file array, FAILURE reason, or `in_progress`
 //! - `POST /sessions/{id}/messages`       — inject a user message and (re)run
 //! - `GET  /sessions/{id}/events`         — SSE: replay history, then live
 //! - `GET  /sessions/{id}/pending`        — pending human approval, if any
@@ -16,7 +18,12 @@
 //!
 //! Configuration via env: `HILTOP_BIND` (default `0.0.0.0:8080`),
 //! `HILTOP_DB` (default `hiltop.db`), `HILTOP_SANDBOX_DIR`, and the
-//! LLM provider variables documented in [`hiltop::llm`].
+//! LLM provider variables documented in [`hiltop::llm`],
+//! `HILTOP_INGEST_DIR` (enables the `ingest_records` tool, appending JSONL
+//! batches under that directory), `HILTOP_SYSTEM_PROMPT` (overrides the
+//! embedded default system prompt sent to the model),
+//! `HILTOP_APPROVAL_TIMEOUT_SECS` (default 300: how long a harness loop
+//! waits for a human decision before continuing on its own).
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -31,20 +38,24 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use hiltop::agent::{AgentClient, UnconfiguredAgent};
 use hiltop::approval::{ApprovalBroker, HumanDecision};
-use hiltop::chat::ChatMessage;
+use hiltop::chat::{ChatMessage, ChatRole};
 use hiltop::db::DbPool;
 use hiltop::engine::run_harness_loop;
 use hiltop::llm::{OpenAiClient, OpenAiConfig};
+use hiltop::prompt::DEFAULT_SYSTEM_PROMPT;
+use hiltop::resolve::{DataSourceResolver, FileSystemResolver, describe_source};
 use hiltop::events::{EventBus, HarnessEvent, LiveEvent};
 use hiltop::state::{HarnessState, Session};
 use hiltop::tools::ToolRegistry;
+use hiltop::tools::ingest::{IngestTool, JsonlSink};
+use hiltop::validate::{CubeYamlValidator, FinalAnswerValidator};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-/// How long a harness loop waits for a human decision before continuing.
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default wait for a human decision before the harness loop continues.
+const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 struct AppState {
@@ -53,6 +64,11 @@ struct AppState {
     broker: ApprovalBroker,
     agent: Arc<dyn AgentClient>,
     tools: ToolRegistry,
+    approval_timeout: Duration,
+    answer_validator: Option<Arc<dyn FinalAnswerValidator>>,
+    /// Maps Organization/User/Entity URIs to concrete datasource files.
+    /// `None` (no HILTOP_DATA_ROOT) leaves resolution to the agent.
+    resolver: Option<Arc<dyn DataSourceResolver>>,
     /// Session loops currently running, keyed by session id.
     loops: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
 }
@@ -64,6 +80,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sandbox_dir = std::env::var("HILTOP_SANDBOX_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir().join("hiltop-sandbox"));
+
+    let approval_timeout = std::env::var("HILTOP_APPROVAL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_APPROVAL_TIMEOUT);
+    println!("approval timeout: {}s", approval_timeout.as_secs());
+
+    // URI resolution: when HILTOP_DATA_ROOT is set, Organization/User/Entity
+    // triples are resolved server-side into concrete, whitelisted data files
+    // before the agent ever runs.
+    let resolver: Option<Arc<dyn DataSourceResolver>> =
+        std::env::var("HILTOP_DATA_ROOT").ok().map(|root| {
+            println!("datasource root: {root}");
+            Arc::new(FileSystemResolver::new(root)) as Arc<dyn DataSourceResolver>
+        });
 
     let db = DbPool::new(&db_path)?;
     println!("database: {db_path}");
@@ -84,11 +116,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // HILTOP_PYTHON pins the interpreter (e.g. a nix venv with
     // matplotlib/pandas for figure + DataFrame capture); otherwise python3
     // is resolved from PATH.
-    let tools = match std::env::var("HILTOP_PYTHON") {
+    let mut tools = match std::env::var("HILTOP_PYTHON") {
         Ok(python) => ToolRegistry::with_python_at(&sandbox_dir, &python)?,
         Err(_) => ToolRegistry::with_python(&sandbox_dir)?,
     };
     println!("python sandbox working dir: {}", sandbox_dir.display());
+
+    // Data ingestion: enabled when a destination is configured. The
+    // destination is deployment config, not agent input — a
+    // prompt-injected agent can write batches but cannot redirect them.
+    if let Ok(dir) = std::env::var("HILTOP_INGEST_DIR") {
+        match JsonlSink::new(&dir) {
+            Ok(sink) => {
+                tools.add_tool(std::sync::Arc::new(IngestTool::new(sink)));
+                println!("ingest: appending JSONL batches to {dir}");
+            }
+            Err(e) => eprintln!("ingest: HILTOP_INGEST_DIR={dir} unusable: {e}"),
+        }
+    }
 
     // LLM client: configured from HILTOP_LLM_* env vars at container
     // *runtime* — the endpoint/key/model are never baked into the image.
@@ -113,12 +158,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // Enforce the Cube-modeling output contract mechanically: a session
+    // whose final answer is not the expected JSON array of parseable YAML
+    // files transitions to Failed instead of Completed.
+    let answer_validator: Option<Arc<dyn FinalAnswerValidator>> =
+        Some(Arc::new(CubeYamlValidator));
+
     let state = AppState {
         db,
         events,
         broker: ApprovalBroker::new(),
         agent,
         tools,
+        approval_timeout,
+        answer_validator,
+        resolver,
         loops: Arc::new(Mutex::new(HashMap::new())),
     };
 
@@ -126,6 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/health", get(health))
         .route("/sessions", post(create_session))
         .route("/sessions/{id}", get(get_session))
+        .route("/sessions/{id}/result", get(get_result))
         .route("/sessions/{id}/messages", post(post_message))
         .route("/sessions/{id}/events", get(sse_events))
         .route("/sessions/{id}/pending", get(get_pending))
@@ -167,23 +222,83 @@ impl From<&Session> for SessionView {
 #[derive(Deserialize)]
 struct CreateSessionBody {
     session_id: Option<String>,
-    /// Optional first user message.
+    /// Legacy free-form first message.
     message: Option<String>,
+    /// Structured Cube-modeling request: the three UUIDs constituting the
+    /// datasource URI, plus an optional natural-language description.
+    organization: Option<String>,
+    user: Option<String>,
+    entity: Option<String>,
+    description: Option<String>,
+}
+
+/// Build the agent-facing user message from a caller request, structured
+/// (`organization`/`user`/`entity`/`description`) or free-form (`message`).
+fn compose_user_message(body: &CreateSessionBody) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let (Some(org), Some(user), Some(entity)) =
+        (&body.organization, &body.user, &body.entity)
+    {
+        parts.push(format!("organization: {org}\nuser: {user}\nentity: {entity}"));
+    }
+    if let Some(description) = &body.description {
+        parts.push(format!("description: {description}"));
+    }
+    if let Some(message) = &body.message {
+        parts.push(message.clone());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
 }
 
 async fn create_session(
     State(st): State<AppState>,
     Json(body): Json<CreateSessionBody>,
-) -> Result<Json<SessionView>, StatusCode> {
+) -> Result<Json<SessionView>, (StatusCode, Json<Value>)> {
+    // Session identity defaults to the Entity UUID: re-requesting the same
+    // entity resumes its session (and its accumulated context) instead of
+    // starting over.
     let id = body
         .session_id
+        .clone()
+        .or_else(|| body.entity.clone())
         .unwrap_or_else(|| format!("s-{}", unique_suffix()));
 
     let session = match st.db.load_session(&id).await {
         Ok(existing) => existing,
         Err(hiltop::db::DbError::NotFound(_)) => {
+            let mut message = compose_user_message(&body);
+
+            // Resolve the URI server-side before the agent runs: the agent
+            // receives concrete, whitelisted file paths, never hunts for
+            // data itself. An unresolvable URI fails fast (400) rather than
+            // burning an agent run.
+            if let (Some(resolver), (Some(org), Some(user), Some(entity))) =
+                (&st.resolver, (&body.organization, &body.user, &body.entity))
+            {
+                match resolver.resolve(org, user, entity).await {
+                    Ok(source) => {
+                        let block = describe_source(&source);
+                        message = Some(match message {
+                            Some(existing) => format!("{existing}\n\n{block}"),
+                            None => block,
+                        });
+                    }
+                    Err(e) => {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": e.to_string() })),
+                        ));
+                    }
+                }
+            }
+
             let mut session = Session::new(&id);
-            if let Some(message) = body.message {
+            session.context_memory.push(system_message());
+            if let Some(message) = message {
                 session.context_memory.push(ChatMessage::user(message));
             }
             st.db
@@ -191,13 +306,19 @@ async fn create_session(
                 .await
                 .map_err(|e| {
                     eprintln!("create_session: save failed: {e}");
-                    StatusCode::INTERNAL_SERVER_ERROR
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "failed to persist session" })),
+                    )
                 })?;
             session
         }
         Err(e) => {
             eprintln!("create_session: load failed: {e}");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to load session" })),
+            ));
         }
     };
 
@@ -215,6 +336,73 @@ async fn get_session(
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
     Ok(Json(SessionView::from(&session)))
+}
+
+/// Structured caller-facing result: the three UUIDs plus the YAML file
+/// array on success, a reason on failure, or `in_progress` while the loop
+/// is still running.
+fn result_json(session: &Session) -> Value {
+    let session_id = session.session_id.clone();
+    match &session.current_state {
+        HarnessState::Completed => {
+            let answer = session
+                .context_memory
+                .iter()
+                .rev()
+                .find_map(|m| match (&m.role, &m.content) {
+                    (ChatRole::Assistant, Some(text)) => Some(text.clone()),
+                    _ => None,
+                });
+            match answer
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|files| files.as_array().cloned())
+            {
+                Some(files) if !files.is_empty() => {
+                    let first = &files[0];
+                    let files: Vec<Value> = files
+                        .iter()
+                        .map(|f| {
+                            json!({
+                                "file_name": f.get("file_name"),
+                                "yaml": f.get("yaml"),
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "status": "completed",
+                        "session_id": session_id,
+                        "organization": first.get("organization"),
+                        "user": first.get("user"),
+                        "entity": first.get("entity"),
+                        "files": files,
+                    })
+                }
+                _ => json!({
+                    "status": "failed",
+                    "session_id": session_id,
+                    "reason": "final answer was not the expected JSON array",
+                }),
+            }
+        }
+        HarnessState::Failed { reason } => json!({
+            "status": "failed",
+            "session_id": session_id,
+            "reason": reason,
+        }),
+        _ => json!({ "status": "in_progress", "session_id": session_id }),
+    }
+}
+
+async fn get_result(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let session = st
+        .db
+        .load_session(&id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Json(result_json(&session)))
 }
 
 #[derive(Deserialize)]
@@ -362,14 +550,35 @@ fn spawn_loop(st: &AppState, session: Session) {
     let tools = st.tools.clone();
     let broker = st.broker.clone();
     let events = st.events.clone();
+    let approval_timeout = st.approval_timeout;
+    let answer_validator = st.answer_validator.clone();
     let loops_arc = st.loops.clone();
     let loop_id = id.clone();
 
     let handle = tokio::spawn(async move {
-        run_harness_loop(session, db, agent, tools, broker, events, APPROVAL_TIMEOUT).await;
+        run_harness_loop(
+            session,
+            db,
+            agent,
+            tools,
+            broker,
+            events,
+            approval_timeout,
+            answer_validator,
+        )
+        .await;
         loops_arc.lock().unwrap().remove(&loop_id);
     });
     loops.insert(id, handle);
+}
+
+/// The system prompt every new session starts with. Deployments can swap
+/// the task (or tune the contract) via `HILTOP_SYSTEM_PROMPT` without
+/// rebuilding the image.
+fn system_message() -> ChatMessage {
+    let prompt = std::env::var("HILTOP_SYSTEM_PROMPT")
+        .unwrap_or_else(|_| DEFAULT_SYSTEM_PROMPT.to_string());
+    ChatMessage::system(prompt)
 }
 
 fn unique_suffix() -> u128 {
@@ -377,4 +586,64 @@ fn unique_suffix() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(org: bool, desc: bool) -> CreateSessionBody {
+        CreateSessionBody {
+            session_id: None,
+            message: None,
+            organization: org.then(|| "123e4567-e89b-12d3-a456-426614174000".to_string()),
+            user: org.then(|| "9f1c2a4e-7b3d-4c5e-9a0b-1d2e3f4a5b6c".to_string()),
+            entity: org.then(|| "aaaaaaaa-1111-2222-3333-444444444444".to_string()),
+            description: desc.then(|| "monthly sales extract".to_string()),
+        }
+    }
+
+    #[test]
+    fn compose_message_from_structured_request() {
+        let message = compose_user_message(&body(true, true)).unwrap();
+        assert!(message.contains("organization: 123e4567-e89b-12d3-a456-426614174000"));
+        assert!(message.contains("entity: aaaaaaaa-1111-2222-3333-444444444444"));
+        assert!(message.contains("description: monthly sales extract"));
+    }
+
+    #[test]
+    fn compose_message_absent_when_nothing_given() {
+        assert!(compose_user_message(&body(false, false)).is_none());
+    }
+
+    #[test]
+    fn result_view_completed_lifts_uuids_and_files() {
+        let answer = serde_json::json!([
+            {"organization": "o", "user": "u", "entity": "e",
+             "file_name": "a.yml", "yaml": "cubes: []"},
+            {"organization": "o", "user": "u", "entity": "e",
+             "file_name": "b.yml", "yaml": "views: []"},
+        ]);
+        let mut session = Session::new("e");
+        session.context_memory.push(ChatMessage::assistant(answer.to_string()));
+        session.current_state = HarnessState::Completed;
+
+        let result = result_json(&session);
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["organization"], "o");
+        assert_eq!(result["files"].as_array().unwrap().len(), 2);
+        assert_eq!(result["files"][1]["file_name"], "b.yml");
+    }
+
+    #[test]
+    fn result_view_failed_and_in_progress() {
+        let mut session = Session::new("x");
+        session.current_state = HarnessState::Failed {
+            reason: "yaml is not valid".to_string(),
+        };
+        assert_eq!(result_json(&session)["status"], "failed");
+
+        session.current_state = HarnessState::AwaitingAgent;
+        assert_eq!(result_json(&session)["status"], "in_progress");
+    }
 }

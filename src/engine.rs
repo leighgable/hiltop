@@ -24,8 +24,15 @@ use crate::db::DbPool;
 use crate::events::{EventBus, HarnessEvent};
 use crate::state::{HarnessState, Session};
 use crate::tools::ToolRegistry;
+use crate::validate::FinalAnswerValidator;
 
 /// Drive `session` until a terminal state (`Completed` / `Failed`).
+///
+/// `answer_validator` is deployment-specific (e.g. Cube YAML contract);
+/// `None` accepts any final answer.
+// The arg list is the loop's full dependency set; bundling it into a
+// context struct would just move the names around.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_harness_loop(
     mut session: Session,
     db: DbPool,
@@ -34,6 +41,7 @@ pub async fn run_harness_loop(
     broker: ApprovalBroker,
     events: EventBus,
     approval_timeout: Duration,
+    answer_validator: Option<Arc<dyn FinalAnswerValidator>>,
 ) {
     loop {
         let Some(next) = step(
@@ -43,6 +51,7 @@ pub async fn run_harness_loop(
             &broker,
             &events,
             approval_timeout,
+            answer_validator.as_deref(),
         )
         .await
         else {
@@ -72,6 +81,7 @@ async fn step(
     broker: &ApprovalBroker,
     events: &EventBus,
     approval_timeout: Duration,
+    answer_validator: Option<&dyn FinalAnswerValidator>,
 ) -> Option<HarnessState> {
     match session.current_state.clone() {
         HarnessState::Initialized => Some(HarnessState::AwaitingAgent),
@@ -106,8 +116,17 @@ async fn step(
                 Some(HarnessState::AwaitingHumanApproval { prompt })
             }
             Ok(AgentTurn::FinalAnswer { text }) => {
-                session.context_memory.push(ChatMessage::assistant(text));
-                Some(HarnessState::IngestingData)
+                session.context_memory.push(ChatMessage::assistant(text.clone()));
+                // The output contract is enforced here, mechanically: the
+                // agent can ignore the prompt's format rules, but it cannot
+                // complete with an answer the validator rejects.
+                match answer_validator {
+                    Some(validator) => match validator.validate(&text) {
+                        Ok(()) => Some(HarnessState::Completed),
+                        Err(reason) => Some(HarnessState::Failed { reason }),
+                    },
+                    None => Some(HarnessState::Completed),
+                }
             }
             Err(e) => Some(HarnessState::Failed {
                 reason: e.to_string(),
@@ -165,19 +184,9 @@ async fn step(
             Some(HarnessState::AwaitingAgent)
         }
 
-        HarnessState::IngestingData => match ingest_to_datastore(&session.context_memory).await {
-            Ok(()) => Some(HarnessState::Completed),
-            Err(reason) => Some(HarnessState::Failed { reason }),
-        },
-
         // Terminal states.
         HarnessState::Completed | HarnessState::Failed { .. } => None,
     }
-}
-
-async fn ingest_to_datastore(_context: &[ChatMessage]) -> Result<(), String> {
-    // TODO: real datastore ingestion.
-    Ok(())
 }
 
 #[cfg(test)]
@@ -196,7 +205,7 @@ mod tests {
         timeout: Duration,
     ) -> Session {
         let session = db.load_session("test").await.unwrap();
-        run_harness_loop(session, db.clone(), agent, tools, broker, events, timeout).await;
+        run_harness_loop(session, db.clone(), agent, tools, broker, events, timeout, None).await;
         db.load_session("test").await.unwrap()
     }
 

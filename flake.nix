@@ -148,6 +148,10 @@
               "HILTOP_DB=/data/hiltop.db"
               "HILTOP_SANDBOX_DIR=/data/sandbox"
               "HILTOP_PYTHON=${sandbox-python}/bin/python3"
+              # Enables the `ingest_records` tool; /data is the image's
+              # persistent volume. Override at container runtime to point
+              # elsewhere or disable (empty string) per deployment.
+              "HILTOP_INGEST_DIR=/data/ingest"
             ];
             ExposedPorts."8080/tcp" = { };
             Volumes."/data" = { };
