@@ -1,0 +1,16 @@
+services:
+  hiltop:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      HILTOP_DB: /data/hiltop.db
+      HILTOP_BIND: 0.0.0.0:8080
+    volumes:
+      - hiltop-data:/data
+    # For local LLM providers running on the host:
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
+
+volumes:
+  hiltop-data:

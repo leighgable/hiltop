@@ -1,5 +1,5 @@
 {
-  description = "Rust ONNX framework environment for iGPU/CPU/NPU";
+  description = "hiltop: lightweight agent harness service with a sandboxed Python tool";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
@@ -41,7 +41,7 @@
       inherit (nixpkgs) lib;
       forAllSystems = lib.genAttrs lib.systems.flakeExposed;
 
-      workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./tools/python; };
+      workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./tools/sandbox; };
 
       overlay = workspace.mkPyprojectOverlay {
         sourcePreference = "wheel";
@@ -51,75 +51,121 @@
         root = "$REPO_ROOT";
       };
 
+      pkgsFor = forAllSystems (
+        system:
+        import nixpkgs {
+          inherit system;
+          overlays = [ rust-overlay.overlays.default ];
+        }
+      );
+
       pythonSets = forAllSystems (
         system:
         let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ rust-overlay.overlays.default ];
-          };
-          python = pkgs.python314;
-          hacks = pkgs.callPackage pyproject-nix.build.hacks { };
-
-          projectOverlay = final: prev: {
-            torch =
-              (hacks.nixpkgsPrebuilt {
-                from = python.pkgs.torchWithRocm;
-                prev = prev.torch;
-              }).overrideAttrs
-                (old: {
-                  passthru = (old.passthru or { }) // {
-                    dependencies = lib.filterAttrs (
-                      name: _: !(lib.hasPrefix "nvidia-" name || lib.hasPrefix "cuda-" name)
-                    ) (old.passthru.dependencies or { });
-                  };
-                });
-            torchvision =
-              (hacks.nixpkgsPrebuilt {
-                from = python.pkgs.torchvision;
-                prev = prev.torch;
-              }).overrideAttrs
-                (old: {
-                  passthru = (old.passthru or { }) // {
-                    dependencies = lib.filterAttrs (
-                      name: _: !(lib.hasPrefix "nvidia-" name || lib.hasPrefix "cuda-" name)
-                    ) (old.passthru.dependencies or { });
-                  };
-                });
-          };
+          pkgs = pkgsFor.${system};
         in
         (pkgs.callPackage pyproject-nix.build.packages {
-          inherit python;
+          python = pkgs.python314;
         }).overrideScope
           (
             lib.composeManyExtensions [
               pyproject-build-systems.overlays.wheel
               overlay
-              projectOverlay
             ]
           )
+      );
+
+      # Sandbox interpreter with matplotlib + pandas (see tools/sandbox).
+      # Used by the docker image via HILTOP_PYTHON.
+      sandboxPythons = forAllSystems (
+        system: pythonSets.${system}.mkVirtualEnv "hiltop-sandbox-env" workspace.deps.default
+      );
+
+      hiltopSrc = lib.cleanSourceWith {
+        src = ./.;
+        filter =
+          path: _type:
+          let
+            base = baseNameOf (toString path);
+          in
+          !(
+            base == "target"
+            || base == ".direnv"
+            || lib.hasSuffix ".db" base
+            || lib.hasSuffix ".db-wal" base
+            || lib.hasSuffix ".db-shm" base
+          );
+      };
+
+      hiltopServices = forAllSystems (
+        system:
+        pkgsFor.${system}.rustPlatform.buildRustPackage {
+          pname = "hiltop-service";
+          version = "0.1.0";
+          src = hiltopSrc;
+          cargoLock.lockFile = ./Cargo.lock;
+          # Tests bind TCP sockets and spawn python; not allowed in the nix
+          # build sandbox. Run them in the devShell / CI instead.
+          doCheck = false;
+        }
+      );
+
+      dockerImages = forAllSystems (
+        system:
+        let
+          pkgs = pkgsFor.${system};
+          hiltop-service = hiltopServices.${system};
+          sandbox-python = sandboxPythons.${system};
+
+          # dockerTools images have no shell/coreutils: create /tmp (1777)
+          # directly in the closure.
+          tmpDir = pkgs.runCommand "hiltop-image-tmp" { } ''
+            mkdir -p $out/tmp
+            chmod 1777 $out/tmp
+          '';
+        in
+        pkgs.dockerTools.buildLayeredImage {
+          name = "hiltop-service";
+          tag = "latest";
+
+          contents = [
+            hiltop-service
+            sandbox-python
+            pkgs.cacert
+            pkgs.dockerTools.fakeNss # provides `nobody`
+            tmpDir
+          ];
+
+          maxLayers = 25;
+
+          config = {
+            Entrypoint = [ "${hiltop-service}/bin/hiltop-service" ];
+            Env = [
+              "PATH=${sandbox-python}/bin"
+              "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+              "TMPDIR=/tmp"
+              # matplotlib writes its font cache here; the image fs is ro.
+              "MPLCONFIGDIR=/tmp/mplconfig"
+              "HILTOP_BIND=0.0.0.0:8080"
+              "HILTOP_DB=/data/hiltop.db"
+              "HILTOP_SANDBOX_DIR=/data/sandbox"
+              "HILTOP_PYTHON=${sandbox-python}/bin/python3"
+            ];
+            ExposedPorts."8080/tcp" = { };
+            Volumes."/data" = { };
+            WorkingDir = "/data";
+            User = "nobody";
+          };
+        }
       );
     in
     {
       devShells = forAllSystems (
         system:
         let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ rust-overlay.overlays.default ];
-          }; # nixpkgs.legacyPackages.${system};
+          pkgs = pkgsFor.${system};
           pythonSet = pythonSets.${system}.overrideScope editableOverlay;
-          virtualenv = pythonSet.mkVirtualEnv "llung-rt-dev-env" workspace.deps.all;
-          rocmEnv = pkgs.symlinkJoin {
-            name = "rocm-combined";
-            paths = with pkgs.rocmPackages; [
-              rocblas
-              hipblas
-              clr # Contains hipcc and the HIP runtime
-              clr.icd # Contains the OpenCL ICD
-              rocminfo # Useful for verifying ROCm detection
-            ];
-          };
+          virtualenv = pythonSet.mkVirtualEnv "hiltop-dev-env" workspace.deps.all;
         in
         {
           default = pkgs.mkShell.override { stdenv = pkgs.clangStdenv; } {
@@ -137,57 +183,31 @@
               ))
               pkgs.openssl
               pkgs.pkg-config
-              rocmEnv
-              pkgs.vulkan-tools
-              pkgs.vulkan-loader
-              pkgs.vulkan-headers
-              pkgs.clinfo # Useful for verifying GPU detection
-              pkgs.ocl-icd # OpenCL loader
-              pkgs.perf
-              pkgs.rust-analyzer
-              pkgs.onnxruntime
             ];
             packages = [
               virtualenv
               pkgs.uv
-              pkgs.nodejs
             ];
             env = {
               UV_NO_SYNC = "1";
               UV_PYTHON = pythonSet.python.interpreter;
               UV_PYTHON_DOWNLOADS = "never";
+              # The dev venv doubles as the sandbox interpreter.
+              HILTOP_PYTHON = "${virtualenv}/bin/python3";
             };
             shellHook = ''
-                unset PYTHONPATH
-                export REPO_ROOT=$(git rev-parse --show-toplevel)
-              # Allow pure-Rust WGPU / Vulkan runtimes to find system laptop drivers
-                export LD_LIBRARY_PATH="/run/opengl-driver/lib:/run/wrappers/lib:${pkgs.vulkan-loader}/lib:$LD_LIBRARY_PATH"
-                export ONNX_STRATEGY="system"
-                export ONNXRUNTIME_STRING="${pkgs.onnxruntime}"
-                export HSA_OVERRIDE_GFX_VERSION=11.0.0
-                export TRITON_ROCM_AMD_ARCH=gfx1100
-                export HSA_ENABLE_SDMA=0
+              unset PYTHONPATH
+              export REPO_ROOT=$(git rev-parse --show-toplevel)
             '';
           };
         }
       );
 
       packages = forAllSystems (system: {
-        default = pythonSets.${system}.mkVirtualEnv "llung-rt-env" workspace.deps.default;
+        default = dockerImages.${system};
+        dockerImage = dockerImages.${system};
+        hiltop-service = hiltopServices.${system};
+        sandbox-python = sandboxPythons.${system};
       });
     };
 }
-
-#             # Allow pure-Rust WGPU / Vulkan runtimes to find system laptop drivers
-#             export LD_LIBRARY_PATH="/run/opengl-driver/lib:/run/wrappers/lib:${pkgs.vulkan-loader}/lib:$LD_LIBRARY_PATH"
-#           '';
-#         };
-#       }
-#     );
-# }
-# export HIP_PATH=${pkgs.rocmPackages.clr}
-# # Tell the OpenCL loader where to find the AMD ICD
-# export OCL_ICD_VENDORS=${pkgs.rocmPackages.clr.icd}/etc/OpenCL/vendors
-# # Ensure libraries can find OpenCL and ROCm at runtime
-# export LD_LIBRARY_PATH=${pkgs.ocl-icd}/lib:${rocmEnv}/lib:$LD_LIBRARY_PATH
-# export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1

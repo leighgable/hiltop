@@ -1,3 +1,10 @@
 target/
 .direnv/
 result/
+__pycache__/
+
+
+# Added by cargo
+
+/target
+/result

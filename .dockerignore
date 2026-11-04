@@ -1,0 +1,7 @@
+target/
+.git/
+.direnv/
+*.db
+*.db-*
+Dockerfile
+docker-compose.yml
