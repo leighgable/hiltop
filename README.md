@@ -1,9 +1,11 @@
-# hiltop
+# hiltop: **h**uman-**i**n-**l**oop **top**
 
-A lightweight agent harness service. Each session runs an agent loop (model →
-tool calls → human-in-the-loop when needed → validated final answer) driven
-over an OpenAI-compatible API, with a sandboxed Python tool, an optional data
-ingestion tool, and an HTTP/SSE interface. The first deployment is a Cube
+Lightweight agent harness service. Each session runs an agent loop (model →
+tool calls → human-in-the-loop when needed → validated final answer)
+over an OpenAI-compatible API over an HTTP/SSE interface. Everything
+that can be a tool is a tool a sandboxed Python tool, an optional data
+ingestion tool, and even the "ask_human" is a tool. The frst deployment
+is a Cube
 data-modeling agent: it receives a datasource URI as three UUIDs
 (Organization/User/Entity), inspects the data, and returns Cube YAML
 (cubes/views/pre-aggregations) as a validated JSON array.
@@ -14,10 +16,10 @@ data-modeling agent: it receives a datasource URI as three UUIDs
   config (`HILTOP_INGEST_DIR`), never from the agent which only supplies
   **table + records**. A prompt injection can write batches but can't redirect
   them anywhere. Table names are sanitized against path traversal — limited to
-  alphanumerics, `_` and `-`.
+  alphanumerics, `_`, `-`.
 - The same philosophy applies to reads: when `HILTOP_DATA_ROOT` is set, the
   harness resolves `Organization/User/Entity` URIs server-side and hands the
-  agent a whitelisted file list; the model never hunts the filesystem.
+  agent a whitelisted file list; the model never searches the filesystem.
 - LLM endpoint, API key, and system prompt are runtime env vars — nothing
   secret or deployment-specific is baked into the image.
 
@@ -26,7 +28,7 @@ data-modeling agent: it receives a datasource URI as three UUIDs
 ### With Nix (any Linux; recommended)
 
 ```sh
-nix build .#dockerImage        # produces ./result -> hiltop-service.tar.gz
+nix build .#dockerImage        # produces ./result which is hiltop-service.tar.gz
 docker load < result           # image: hiltop-service:latest
 ```
 
@@ -43,10 +45,10 @@ Dev shell (Rust toolchain + sandbox venv on `PATH`/`HILTOP_PYTHON`, plus
 
 ```sh
 nix develop
-cargo test                     # tests bind sockets and spawn python; not run in the nix build sandbox
+cargo test     # tests bind sockets and spawn python; not run in the nix build sandbox
 ```
 
-Note: flakes only see git-tracked files — `git add` new sources before
+Footgun Note: flakes only see git-tracked files — `git add` new sources before
 `nix build`, or the build sees a stale tree.
 
 ### Without Nix
@@ -61,8 +63,8 @@ cargo test
 ./target/release/hiltop-service
 ```
 
-Or use the multi-stage `Dockerfile` at the repo root (Debian-based, needs no
-nix):
+Non-nix multi-stage `Dockerfile` at the repo root (Debian-based, needs no
+nix) frowny-face:
 
 ```sh
 docker build -t hiltop-service .
@@ -121,6 +123,7 @@ Or `docker compose up` with the `environment:` block in
 
 ### NixOS — bare systemd service (no container)
 
+- If you dont use Nix, you should start!
 ```nix
 {
   systemd.services.hiltop = {
@@ -139,16 +142,16 @@ Or `docker compose up` with the `environment:` block in
         "HILTOP_LLM_BASE_URL=https://your-endpoint/openai/v1"
         "HILTOP_LLM_MODEL=your-model"
         # Ingest + datasource resolution:
-        "HILTOP_INGEST_DIR=/var/lib/hiltop/ingest"
+        "HILTOP_INGEST_DIR=/var/lib/hiltop/ingest" # this probably is unnecessary?
         "HILTOP_DATA_ROOT=/var/lib/hiltop/sources"
-        # Optional: forward every harness event to a gRPC notification
+        # If you want: forward every harness event to a gRPC notification
         # bridge (see proto/notifications.proto); omit = no forwarding.
         # "HILTOP_GRPC_ENDPOINT=http://rabbitmq-bridge:50051"
       ];
     };
   };
 
-  # Handy when hiltop is used as a flake input; expose the port.
+  # as a flake input; expose the port.
   networking.firewall.allowedTCPPorts = [ 8080 ];
 }
 ```
@@ -205,3 +208,18 @@ curl localhost:8080/sessions/aaaaaaaa-1111-2222-3333-444444444444/result
 # Live progress: GET /sessions/{id}/events (SSE replay + live)
 # Human-in-the-loop: GET /sessions/{id}/pending, POST /sessions/{id}/decisions
 ```
+## Next Steps
+
+Currently, the system prompt is built in (but overridable with an env var) and
+all traces are saved to an internal sql database. Eventually, we should add the
+traces to the gRPC emissions, and hook the agent harness up to GEPA-style prompt
+optimization.
+
+Steve has some caching magic for the prompts/traces that we should definitely
+move to rather than my gRPC emissions.
+
+Now, the agent's schemas are run through `serde_yaml` to validate the yaml is
+well-formed. We should test building the harness with `rtt` as a tool. Then
+we can convert the agent's yaml schema to json, convert the tabular data to
+json, and then **unify** them and surface any inconsistencies, without bothering
+the human-in-the-loop--no more hallucinations because `rtt` never hallucinates.

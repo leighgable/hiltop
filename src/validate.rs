@@ -77,12 +77,36 @@ impl FinalAnswerValidator for CubeYamlValidator {
                 .get("yaml")
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("{context}: missing string field `yaml`"))?;
+            // Comments are stripped by YAML parsing, so the description
+            // comment can only be verified on the raw text: line 1 must be
+            // a substantive `# ...` natural-language description (see the
+            // system prompt's Output contract).
+            check_description_comment(yaml).map_err(|e| format!("{context} ({file_name}): {e}"))?;
             serde_yaml::from_str::<serde_yaml::Value>(yaml).map_err(|e| {
                 format!("{context} ({file_name}): `yaml` is not valid YAML: {e}")
             })?;
         }
 
         Ok(())
+    }
+}
+
+/// The first line of every emitted schema must be a natural-language
+/// description comment (`# ...`). Retrieval later in the pipeline keys off
+/// these comments, and YAML parsers discard comments — so this is checked
+/// on the raw text, before parsing.
+fn check_description_comment(yaml: &str) -> Result<(), String> {
+    const MIN_CHARS: usize = 12;
+    let first_line = yaml.lines().next().unwrap_or("").trim();
+    let text = first_line.trim_start_matches('#').trim();
+    if first_line.starts_with('#') && text.chars().count() >= MIN_CHARS {
+        Ok(())
+    } else {
+        Err(format!(
+            "`yaml` must begin with a natural-language description comment, \
+             e.g. `# description: <what this schema contains and what it is for>` \
+             (first line, at least {MIN_CHARS} characters)"
+        ))
     }
 }
 
@@ -117,7 +141,10 @@ mod tests {
     }
 
     fn valid_answer() -> String {
-        json!([good_file("cubes:\n  - name: orders\n")]).to_string()
+        json!([good_file(
+            "# description: Orders cube with revenue measures and status dimensions.\ncubes:\n  - name: orders\n",
+        )])
+        .to_string()
     }
 
     #[test]
@@ -172,6 +199,27 @@ mod tests {
         let mut file = good_file("cubes: []");
         file["file_name"] = json!("orders.json");
         assert!(CubeYamlValidator.validate(&json!([file]).to_string()).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_or_trivial_description_comment() {
+        // No comment at all.
+        let err = CubeYamlValidator
+            .validate(&json!([good_file("cubes: []")]).to_string())
+            .unwrap_err();
+        assert!(err.contains("description comment"), "error explains: {err}");
+        assert!(err.contains("orders.yml"), "error names the file: {err}");
+
+        // Comment too short to be a useful description.
+        assert!(CubeYamlValidator
+            .validate(&json!([good_file("# orders\ncubes: []")]).to_string())
+            .is_err());
+    }
+
+    #[test]
+    fn accepts_leading_description_comment() {
+        let yaml = "# description: Monthly revenue rollups for the orders cube.\ncubes:\n  - name: orders\n";
+        CubeYamlValidator.validate(&json!([good_file(yaml)]).to_string()).unwrap();
     }
 
     #[test]
