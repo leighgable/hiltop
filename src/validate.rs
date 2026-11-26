@@ -95,7 +95,7 @@ impl FinalAnswerValidator for CubeYamlValidator {
 /// description comment (`# ...`). Retrieval later in the pipeline keys off
 /// these comments, and YAML parsers discard comments — so this is checked
 /// on the raw text, before parsing.
-fn check_description_comment(yaml: &str) -> Result<(), String> {
+pub(crate) fn check_description_comment(yaml: &str) -> Result<(), String> {
     const MIN_CHARS: usize = 12;
     let first_line = yaml.lines().next().unwrap_or("").trim();
     let text = first_line.trim_start_matches('#').trim();

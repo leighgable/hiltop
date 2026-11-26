@@ -1,7 +1,6 @@
 target/
 .git/
 .direnv/
-*.db
-*.db-*
+result
 Dockerfile
 docker-compose.yml

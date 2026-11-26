@@ -1,23 +1,49 @@
 services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: hiltop
+      POSTGRES_PASSWORD: hiltop
+      POSTGRES_DB: hiltop
+    volumes:
+      - hiltop-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hiltop -d hiltop"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
   hiltop:
     build: .
+    # Or the nix-built image: `nix build .#dockerImage && docker load < result`
+    # image: hiltop-service:latest
     ports:
       - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
-      HILTOP_DB: /data/hiltop.db
       HILTOP_BIND: 0.0.0.0:8080
+      HILTOP_DATABASE_URL: postgres://hiltop:hiltop@postgres:5432/hiltop
+      # Local only: in real deployments a separate migration service owns
+      # the schema (migrations/).
+      HILTOP_DB_MIGRATE: "true"
       # LLM provider — set at runtime, never baked into the image.
       # HILTOP_LLM_BASE_URL: http://host.docker.internal:11434/v1
       # HILTOP_LLM_API_KEY: sk-local
       # HILTOP_LLM_MODEL: llama3.1
-      # Data ingestion tool destination (<table>.jsonl files). Default in the
-      # nix image: /data/ingest (on the persistent volume).
-      # HILTOP_INGEST_DIR: /data/ingest
+    # Must exceed drain delay + grace period (5 + 20 s by default).
+    stop_grace_period: 30s
     volumes:
+      # Scratch space (python sandbox); durable state is in Postgres.
       - hiltop-data:/data
     # For local LLM providers running on the host:
     # extra_hosts:
     #   - "host.docker.internal:host-gateway"
+    # Several replicas share the database safely (session leases):
+    # deploy:
+    #   replicas: 2   # then drop the fixed host port mapping above
 
 volumes:
+  hiltop-pg:
   hiltop-data:

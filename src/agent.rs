@@ -16,8 +16,11 @@ pub enum AgentTurn {
         name: String,
         arguments: Value,
     },
-    /// Block (up to the approval timeout) for a human decision on `prompt`.
-    RequestHuman { prompt: String },
+    /// The model called `ask_human`. Non-blocking: the harness records the
+    /// question (returned with the session's output), answers the call with
+    /// a synthetic "recorded, proceed with your defaults" result, and goes
+    /// straight back to the agent.
+    RequestHuman { call_id: String, prompt: String },
     /// Final answer: no more tool calls, wrap up.
     FinalAnswer { text: String },
 }

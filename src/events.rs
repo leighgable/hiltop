@@ -8,13 +8,14 @@
 //!   SSE/WebSocket, a TUI, log sinks, ...). Fan-out; lagging subscribers are
 //!   dropped with a `Lagged` error instead of slowing the loop;
 //! - an unbounded queue drained by a background writer task that persists
-//!   every event through [`DbPool::insert_event`], giving an ordered audit
-//!   log that late joiners can replay via `DbPool::list_events`;
+//!   every event through [`SessionStore::insert_event`] (PostgreSQL in
+//!   production), giving an ordered audit log that late joiners — on any
+//!   replica — can replay via `SessionStore::list_events`;
 //! - optionally (only when the deployment sets `HILTOP_GRPC_ENDPOINT`), a
 //!   background forwarder that hands every event to an external
 //!   `NotificationService` gRPC endpoint — e.g. a bridge onto RabbitMQ.
 //!   Disabled by default; events published while the endpoint is down are
-//!   dropped after logging (the SQLite audit log stays the durable record).
+//!   dropped after logging (the Postgres audit log stays the durable record).
 //!
 //! This is the "callback" surface for a UI: subscribe, then render
 //! [`HarnessEvent`]'s `Display` impl (e.g. `tool call execute_python …`).
@@ -27,9 +28,8 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::approval::HumanDecision;
-use crate::db::DbPool;
 use crate::state::HarnessState;
+use crate::store::SessionStore;
 
 /// Generated from `proto/notifications.proto`. The notification bridge
 /// (external to hiltop, e.g. a gRPC→RabbitMQ gateway) implements
@@ -56,12 +56,15 @@ pub enum HarnessEvent {
         summary: String,
         is_error: bool,
     },
-    HumanApprovalRequested {
+    /// The agent raised a question for a human (recorded, non-blocking).
+    HumanInputRequested {
+        request_id: i64,
         prompt: String,
     },
-    HumanDecision {
-        prompt: String,
-        decision: HumanDecision,
+    /// A human answered a recorded question; the session resumes with it.
+    HumanInputAnswered {
+        request_id: i64,
+        answer: String,
     },
 }
 
@@ -88,11 +91,11 @@ impl fmt::Display for HarnessEvent {
                 let suffix = if *is_error { " (error)" } else { "" };
                 write!(f, "tool result {name}: {first_line}{suffix}")
             }
-            HarnessEvent::HumanApprovalRequested { prompt } => {
-                write!(f, "approval requested: {prompt}")
+            HarnessEvent::HumanInputRequested { request_id, prompt } => {
+                write!(f, "human input requested #{request_id}: {prompt}")
             }
-            HarnessEvent::HumanDecision { prompt, decision } => {
-                write!(f, "human decision on \"{prompt}\": {}", decision.summary())
+            HarnessEvent::HumanInputAnswered { request_id, answer } => {
+                write!(f, "human answered #{request_id}: {answer}")
             }
         }
     }
@@ -135,9 +138,9 @@ pub struct EventBus {
 }
 
 impl EventBus {
-    /// Create a bus that persists every published event to `db` from a
+    /// Create a bus that persists every published event to `store` from a
     /// background task.
-    pub fn new(db: DbPool) -> Self {
+    pub fn new(db: Arc<dyn SessionStore>) -> Self {
         let (broadcast, _) = broadcast::channel(256);
         let (queue, mut rx) = mpsc::unbounded_channel::<BusMessage>();
         let (shutdown, mut shutdown_rx) = mpsc::channel(1);
@@ -196,16 +199,16 @@ impl EventBus {
     /// published events are lost.
     pub async fn close(&self) {
         let _ = self.shutdown.send(()).await;
-        if let Ok(mut guard) = self.writer.lock() {
-            if let Some(handle) = guard.take() {
-                let _ = handle.await;
-            }
+        // Take the handle out first: never hold a std Mutex guard across an
+        // await.
+        let writer = self.writer.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(handle) = writer {
+            let _ = handle.await;
         }
         // The gRPC sink is best-effort; abort without waiting for the bridge.
-        if let Ok(mut guard) = self.grpc_task.lock() {
-            if let Some(handle) = guard.take() {
-                handle.abort();
-            }
+        let grpc = self.grpc_task.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(handle) = grpc {
+            handle.abort();
         }
     }
 
@@ -233,7 +236,7 @@ impl EventBus {
 
     /// Subscribe to the live event stream (all sessions). Returns
     /// immediately with a receiver; missed history is available via
-    /// `DbPool::list_events`.
+    /// `SessionStore::list_events`.
     pub fn subscribe(&self) -> broadcast::Receiver<LiveEvent> {
         self.broadcast.subscribe()
     }
@@ -243,7 +246,7 @@ impl EventBus {
 /// first (retrying, so a bridge that starts after hiltop doesn't lose early
 /// events — they accumulate in the unbounded queue); then one unary `Notify`
 /// per event, serialized. Anything that fails is logged and dropped:
-/// notifications must never crash the harness, and the SQLite audit log
+/// notifications must never crash the harness, and the Postgres audit log
 /// remains the durable record.
 async fn grpc_sink_loop(
     endpoint: String,
@@ -287,11 +290,21 @@ async fn grpc_sink_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::HarnessState;
+    use crate::state::{HarnessState, Session};
+    use crate::store::{MemoryStore, SessionMeta};
+
+    async fn store_with_session(id: &str) -> Arc<MemoryStore> {
+        let store = Arc::new(MemoryStore::default());
+        store
+            .create_session(&Session::new(id), &SessionMeta::default())
+            .await
+            .unwrap();
+        store
+    }
 
     #[tokio::test]
     async fn subscribers_receive_published_events_and_history_is_stored() {
-        let db = DbPool::in_memory().unwrap();
+        let db = store_with_session("s1").await;
         let bus = EventBus::new(db.clone());
         let mut rx = bus.subscribe();
 
@@ -377,7 +390,7 @@ mod tests {
                 .unwrap();
         });
 
-        let db = DbPool::in_memory().unwrap();
+        let db = store_with_session("s1").await;
         let mut bus = EventBus::new(db.clone());
         bus.attach_grpc_sink(&format!("http://{addr}"));
 

@@ -27,7 +27,25 @@ serde_json.workspace = true
 tokio.workspace = true
 axum = "0.8"
 async-trait = "0.1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+# External PostgreSQL for all harness state (sessions, events, human-input
+# requests, inbox). rustls (not native-tls), like reqwest/tonic below: the nix
+# image stays free of openssl. `native-roots` honours SSL_CERT_FILE, so a
+# private CA for a managed Postgres can be mounted at runtime. Only the
+# runtime-checked `sqlx::query*` functions are used (no `query!` macros), so
+# building needs no database. `migrate` embeds ./migrations for the opt-in
+# HILTOP_DB_MIGRATE and for `#[sqlx::test]`.
+sqlx = { version = "0.9", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls-ring-native-roots",
+  "postgres",
+  "json",
+  "chrono",
+  "migrate",
+  "macros",
+] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+# CancellationToken: SIGTERM -> graceful shutdown fan-out.
+tokio-util = { version = "0.7", features = ["rt"] }
 async-stream = "0.3"
 futures-core = "0.3"
 # rustls (not native-tls) keeps the nix docker image free of openssl.
@@ -49,5 +67,13 @@ tonic-prost = "0.14"
 # tonic 0.14 split prost codegen out of tonic-build into tonic-prost-build.
 tonic-prost-build = "0.14"
 
+[features]
+# Postgres-backed integration tests (tests/pg_store.rs). Need DATABASE_URL
+# pointing at a server where the user may CREATE DATABASE; the nix dev shell
+# provides one via `hiltop-pg-start`.
+pg-tests = []
+
 [dev-dependencies]
 tokio-stream = { version = "0.1", features = ["net"] }
+# `ServiceExt::oneshot` for in-process router tests.
+tower = { version = "0.5", features = ["util"] }

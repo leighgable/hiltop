@@ -33,7 +33,7 @@ use crate::chat::{ChatMessage, ChatRole};
 /// is never sent to the tool registry. Function-calling is a much more
 /// reliable channel for this than asking the model for a special output
 /// format.
-pub const ASK_HUMAN_TOOL_NAME: &str = "ask_human";
+pub use crate::human::ASK_HUMAN_TOOL_NAME;
 
 /// Tool schema advertised to the model for `ask_human`.
 fn ask_human_tool_schema() -> ToolSchema {
@@ -42,11 +42,13 @@ fn ask_human_tool_schema() -> ToolSchema {
         function: tools::FunctionCall {
             name: ASK_HUMAN_TOOL_NAME.to_string(),
             description: Some(
-                "Ask the human operator a question in natural language, when a \
-                 modeling decision cannot be resolved by inspecting the data. \
-                 Batch all open questions into ONE call, numbered, each with \
-                 your recommended default; if the human does not answer, your \
-                 defaults are used."
+                "Raise a question for the human operator, in natural language, \
+                 when a modeling decision cannot be resolved by inspecting the \
+                 data. Non-blocking: the question is recorded and returned to \
+                 the operator together with your final output; no answer will \
+                 arrive during this run, so continue immediately with your \
+                 recommended defaults. Batch all open questions into ONE call, \
+                 numbered, each with your recommended default."
                     .to_string(),
             ),
             parameters: serde_json::json!({
@@ -180,26 +182,32 @@ impl AgentClient for OpenAiClient {
             return Err(AgentError("LLM returned no choices".to_string()));
         };
 
-        // A call to the `ask_human` pseudo-tool becomes a human-approval
-        // turn; everything else stays a regular tool call.
-        if let Some(call) = choice
-            .message
-            .tool_calls
-            .as_ref()
-            .and_then(|calls| calls.first())
-            .filter(|call| call.function.name == ASK_HUMAN_TOOL_NAME)
-        {
-            let question = serde_json::from_str::<Value>(&call.function.arguments)
-                .ok()
-                .and_then(|args| {
-                    args.get("question").and_then(Value::as_str).map(String::from)
-                })
-                .unwrap_or_else(|| "The agent has a question for you.".to_string());
-            return Ok(AgentTurn::RequestHuman { prompt: question });
+        // A call to the `ask_human` pseudo-tool becomes a (non-blocking)
+        // human-input turn; everything else stays a regular tool call.
+        if let Some(turn) = ask_human_turn(&choice.message) {
+            return Ok(turn);
         }
 
         to_agent_turn(choice.message)
     }
+}
+
+/// Map a leading `ask_human` call to [`AgentTurn::RequestHuman`], keeping the
+/// call id so the harness can answer it with a matching tool result.
+fn ask_human_turn(message: &ResponseMessage) -> Option<AgentTurn> {
+    let call = message
+        .tool_calls
+        .as_ref()
+        .and_then(|calls| calls.first())
+        .filter(|call| call.function.name == ASK_HUMAN_TOOL_NAME)?;
+    let prompt = serde_json::from_str::<Value>(&call.function.arguments)
+        .ok()
+        .and_then(|args| args.get("question").and_then(Value::as_str).map(String::from))
+        .unwrap_or_else(|| "The agent has a question for you.".to_string());
+    Some(AgentTurn::RequestHuman {
+        call_id: call.id.clone(),
+        prompt,
+    })
 }
 
 /// Convert the model's reply into the single-turn contract the engine
@@ -427,24 +435,37 @@ mod tests {
 
     #[test]
     fn ask_human_interception_maps_to_request_human() {
-        // Mirrors the interception in `OpenAiClient::complete`: an
-        // ask_human tool call becomes a RequestHuman turn.
         let args = serde_json::json!({"question": "Does amount include tax?"});
-        let call = ResponseToolCall {
-            id: "call_3".to_string(),
-            function: ResponseFunction {
-                name: ASK_HUMAN_TOOL_NAME.to_string(),
-                arguments: serde_json::to_string(&args).unwrap(),
-            },
+        let message = ResponseMessage {
+            content: None,
+            tool_calls: Some(vec![ResponseToolCall {
+                id: "call_3".to_string(),
+                function: ResponseFunction {
+                    name: ASK_HUMAN_TOOL_NAME.to_string(),
+                    arguments: serde_json::to_string(&args).unwrap(),
+                },
+            }]),
         };
-        assert_eq!(call.function.name, ASK_HUMAN_TOOL_NAME);
-        let question = serde_json::from_str::<Value>(&call.function.arguments)
-            .unwrap()
-            .get("question")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .unwrap();
-        assert_eq!(question, "Does amount include tax?");
+        assert_eq!(
+            ask_human_turn(&message),
+            Some(AgentTurn::RequestHuman {
+                call_id: "call_3".to_string(),
+                prompt: "Does amount include tax?".to_string(),
+            })
+        );
+
+        // Regular tool calls are not intercepted.
+        let other = ResponseMessage {
+            content: None,
+            tool_calls: Some(vec![ResponseToolCall {
+                id: "call_4".to_string(),
+                function: ResponseFunction {
+                    name: "execute_python".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }]),
+        };
+        assert_eq!(ask_human_turn(&other), None);
     }
 
     #[test]

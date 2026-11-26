@@ -16,8 +16,10 @@ message Notification {
   string session_id = 1;
   // JSON serialization of `HarnessEvent` (src/events.rs). It is serde-tagged:
   // the `kind` field discriminates the variant ("state_changed",
-  // "tool_call_started", "tool_call_finished", "human_approval_requested",
-  // "human_decision").
+  // "tool_call_started", "tool_call_finished", "human_input_requested",
+  // "human_input_answered"). Human input is non-blocking: a
+  // `human_input_requested` event carries the question the agent recorded
+  // (its `request_id` is used to answer it over the HTTP API).
   string event_json = 2;
 }
 
